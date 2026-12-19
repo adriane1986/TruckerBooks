@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const payrollModule = require("./payroll");
+const ownerPortfolioBridge = require("./owner-portfolio-bridge");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const zlib = require("zlib");
@@ -3531,10 +3532,11 @@ function earnReferralCommission(db, user) {
   });
 }
 
-function releaseEligibleBonuses(db) {
+function releaseEligibleBonuses(db, subscriberFreeMonthsOnly = false) {
   let changed = false;
   const now = new Date();
-  [...(db.partners || []), ...(db.users || [])].forEach((account) => {
+  const accounts = subscriberFreeMonthsOnly ? db.users : [...(db.partners || []), ...(db.users || [])];
+  accounts.forEach((account) => {
     (account.commissions || []).forEach((commission) => {
       if (commission.rewardType === "free_month" && commission.status === "reward_pending_60_days") {
         const eligibleAt = new Date(commission.eligibleAt || "");
@@ -3546,7 +3548,7 @@ function releaseEligibleBonuses(db) {
         }
         return;
       }
-      if (commission.commissionType !== "signup_bonus_30_day" || commission.status !== "bonus_pending") return;
+      if (subscriberFreeMonthsOnly || commission.commissionType !== "signup_bonus_30_day" || commission.status !== "bonus_pending") return;
       const eligibleAt = new Date(commission.eligibleAt || "");
       if (!Number.isNaN(eligibleAt.getTime()) && eligibleAt <= now) {
         commission.status = "earned";
@@ -3748,6 +3750,14 @@ function requireAdmin(user, res) {
 }
 
 async function handleApi(req, res, pathname) {
+  if (req.headers["x-runvara-owner-bridge"] !== undefined) {
+    return ownerPortfolioBridge.handle(req, res, pathname, {
+      sendJson, sendError, readBody, readDb, writeDb, releaseEligibleBonuses, dataDir, ownerEmail, ownerCustomerSummary, isActiveReferralCustomer
+    });
+  }
+  if (pathname === "/api/owner/portfolio" || pathname.startsWith("/api/owner/customer-queue")) {
+    return sendError(res, 401, "Owner connection required.");
+  }
   if (["/api/payroll", "/api/payroll/export"].includes(pathname)) {
     if (req.method === "POST" && req.headers.origin !== originForRequest(req)) {
       return sendError(res, 403, "Open the RUNVARA dashboard to submit payroll changes.");
@@ -5489,7 +5499,9 @@ function serveStatic(req, res, pathname) {
   }
   const requested = pathname === "/" ? "/index.html" : pathname === "/owner" ? "/owner.html" : pathname === "/partners" ? "/partners.html" : pathname;
   const filePath = path.normalize(path.join(rootDir, requested));
-  if (!filePath.startsWith(rootDir)) {
+  const relative = path.relative(rootDir, filePath);
+  if (relative === ".." || relative.startsWith(".." + path.sep) ||
+      ["data", "data-beta"].includes(relative.split(path.sep)[0].toLowerCase())) {
     res.writeHead(403, secureHeaders({ "Content-Type": "text/plain; charset=utf-8" }));
     res.end("Forbidden");
     return;
@@ -5741,7 +5753,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-rescanAllStoredDocuments()
+(process.env.RUNVARA_SKIP_STARTUP_RESCAN === "1" ? Promise.resolve() : rescanAllStoredDocuments())
   .catch((error) => {
     logError(error, { phase: "startup-document-rescan" });
     console.warn(`Document rescan skipped: ${error.message}`);
