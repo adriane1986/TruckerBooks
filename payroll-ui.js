@@ -19,7 +19,9 @@ function rateFields() {
   byId("rate-label").textContent = ({ "Per mile": "$ per mile", "Percentage of load": "Percent of load revenue",
     Hourly: "$ per hour", Salary: "Annual salary in dollars" })[method];
   byId("period-field").hidden = method !== "Salary";
-  byId("rate").step = method === "Per mile" ? "0.0001" : "0.01";
+  const rate = byId("rate");
+  rate.step = method === "Per mile" ? "0.0001" : "0.01";
+  rate.min = rate.step;
 }
 function hoursField() {
   byId("hours-field").hidden = data?.profiles.find(profile => profile.id === byId("profile").value)?.method !== "Hourly";
