@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
+const payrollModule = require("./payroll");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const zlib = require("zlib");
@@ -3747,6 +3748,41 @@ function requireAdmin(user, res) {
 }
 
 async function handleApi(req, res, pathname) {
+  if (["/api/payroll", "/api/payroll/export"].includes(pathname)) {
+    if (req.method === "POST" && req.headers.origin !== originForRequest(req)) {
+      return sendError(res, 403, "Open the RUNVARA dashboard to submit payroll changes.");
+    }
+    const body = req.method === "POST" ? await readBody(req) : null;
+    const db = readDb();
+    const { token, user, actor } = getCurrentUser(req, db);
+    if (!user) return sendError(res, 401, "Sign in to view payroll.");
+    if (db.sessions[token]?.driverId && (!actor || isDriverActor(actor))) {
+      return sendError(res, 403, "This account cannot access employer payroll.");
+    }
+    if (!requirePermission(actor || user, res, "processSettlements")) return;
+    const canApprove = !db.sessions[token]?.driverId && (user.adminRole || "owner") === "owner";
+    const payroll = payrollModule.snapshot(user);
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method === "GET" && pathname === "/api/payroll") {
+      const drivers = (user.drivers || []).filter(item => item.role === "driver" || !item.role)
+        .map(({ id, name }) => ({ id, name }));
+      return sendJson(res, 200, { ...payroll, canApprove, drivers });
+    }
+    if (req.method === "GET" && pathname === "/api/payroll/export") {
+      res.writeHead(200, secureHeaders({ "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="approved-settlements.csv"' }));
+      return res.end(payrollModule.csv(payroll.statements));
+    }
+    if (req.method !== "POST" || pathname !== "/api/payroll") return sendError(res, 405, "Method not allowed.");
+    try {
+      const record = payrollModule.change(user, body, (actor || user).email, canApprove);
+      writeDb(db);
+      return sendJson(res, 200, { record });
+    } catch (error) {
+      if (!error.status) throw error;
+      return sendError(res, error.status, error.message);
+    }
+  }
+
   const db = normalizeAndSaveDb();
   const bonusesReleased = releaseEligibleBonuses(db);
   const { token, user, actor, expired } = getCurrentUser(req, db);

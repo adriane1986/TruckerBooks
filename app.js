@@ -634,7 +634,7 @@ function renderNav() {
       <span data-icon="${item.icon}"></span>
       ${item.label}
     </button>
-  `).join("") + `
+  `).join("") + (hasPermission("processSettlements") && !isDriverAccount() ? `<a class="nav-button" href="/payroll.html">Payroll &amp; Driver Settlements</a>` : "") + `
     <button class="nav-button signoff-button" type="button" data-sign-out>
       <span data-icon="log-out"></span>
       Sign Out

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payroll &amp; Driver Settlements | RUNVARA</title><link rel="stylesheet" href="/styles.css"><script src="/payroll-ui.js" defer></script></head>
+<body><main class="content"><p><a href="/">Back to RUNVARA</a></p><h1>Payroll &amp; Driver Settlements</h1>
+<p id="notice" role="status"></p><div id="workspace" hidden>
+<section class="panel"><header class="panel-header"><h2>Employee and contractor profiles</h2></header><div class="panel-body">
+<form class="support-form" id="profile-form"><label>Profile<select id="edit-profile" name="id"></select></label>
+<label>Full name<input name="name" maxlength="180" required></label>
+<label>Worker type<select name="classification"><option>Employee</option><option>Contractor</option></select></label>
+<label>Linked driver<select name="driverId" id="driver"></select></label>
+<label>Pay method<select id="method" name="method"><option>Per mile</option><option>Percentage of load</option><option>Hourly</option><option>Salary</option></select></label>
+<label><span id="rate-label">Rate</span><input id="rate" name="rate" type="number" min="0.0001" step="0.0001" required></label>
+<label id="period-field">Pay periods per year<select name="periods"><option>52</option><option>26</option><option>24</option><option>12</option></select></label>
+<button class="primary-button" type="submit">Save profile</button></form></div></section>
+<section class="panel"><header class="panel-header"><h2>Prepare a settlement</h2></header><div class="panel-body">
+<form class="support-form" id="draft-form">
+<label>Worker<select id="profile" name="profileId" required></select></label>
+<label>Period starts<input type="date" name="start" required></label>
+<label>Period ends<input type="date" name="end" required></label>
+<label id="hours-field">Hours worked<input name="hours" type="number" min="0" max="999" step="0.01"></label>
+<label>Supplemental earnings<input name="supplemental" type="number" min="0" step="0.01"></label>
+<label>Bonus<input name="bonus" type="number" min="0" step="0.01"></label>
+<label>Reimbursement<input name="reimbursement" type="number" min="0" step="0.01"></label>
+<label>Authorized deduction<input name="deduction" type="number" min="0" step="0.01"></label>
+<label>Adjustment reason<input name="note" maxlength="180"></label>
+<label><input id="authorization" type="checkbox"> I confirm the employer authorized the deduction.</label>
+<button class="primary-button" type="submit">Create draft</button></form></div></section>
+<section class="panel"><header class="panel-header"><h2>Settlement history</h2><a href="/api/payroll/export">Export approved CSV</a></header>
+<div class="panel-body"><p id="report"></p><div id="statements"></div></div></section>
+</div></main></body></html>
