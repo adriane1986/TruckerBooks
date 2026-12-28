@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const payrollModule = require("./payroll");
+const workspaceBilling = require("./workspace-subscription");
 const ownerPortfolioBridge = require("./owner-portfolio-bridge");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -584,6 +585,7 @@ function publicUser(user) {
   const tier = subscriptionPlans[user.subscriptionTier] ? user.subscriptionTier : "silver";
   const plan = currentPlan({ ...user, subscriptionTier: tier });
   const activeGrant = activeSupportGrant(user);
+  const workspaceSubscription = workspaceBilling.publicWorkspace(user);
   return {
     id: user.id,
     companyId: companyIdFor(user),
@@ -602,7 +604,8 @@ function publicUser(user) {
     permissionCatalog,
     mfa: publicMfaStatus(user),
     subscriptionTier: tier,
-    subscription: plan,
+    subscription: workspaceSubscription?.plan || plan,
+    workspaceSubscription,
     trucks: user.trucks || [],
     drivers: (user.drivers || []).map((driver) => ({
       id: driver.id,
@@ -1655,13 +1658,14 @@ function originForRequest(req) {
   return `${proto}://${req.headers.host}`;
 }
 
-async function stripeRequest(pathname, params) {
+async function stripeRequest(pathname, params, idempotencyKey) {
   if (!stripeSecretKey) throw new Error("Stripe is not connected yet.");
   const response = await fetch(`https://api.stripe.com/v1${pathname}`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${stripeSecretKey}`,
-      "Content-Type": "application/x-www-form-urlencoded"
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {})
     },
     body: new URLSearchParams(params)
   });
@@ -1722,14 +1726,128 @@ async function createStripeCheckoutSession(req, user, interval = "month") {
   return stripeRequest("/checkout/sessions", params);
 }
 
-async function retrieveStripeCheckoutSession(sessionId) {
+async function retrieveStripeCheckoutSession(sessionId, includeSubscription = false) {
   if (!stripeSecretKey) throw new Error("Stripe is not connected yet.");
-  const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+  const url = new URL(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`);
+  if (includeSubscription) url.searchParams.append("expand[]", "subscription");
+  const response = await fetch(url, {
     headers: { Authorization: `Bearer ${stripeSecretKey}` }
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.error?.message || "Could not verify Stripe checkout.");
   return payload;
+}
+
+async function handleWorkspaceBilling(req, res, pathname, user) {
+  if (!requirePermission(user, res, "changeSubscription")) return;
+  if (req.headers.origin !== originForRequest(req)) return sendError(res, 403, "Open RUNVARA to manage this subscription.");
+  if (!stripeConfigured) return sendError(res, 503, "Multi-Company checkout is not available yet.");
+  if (betaMode && (!betaPaymentTestingEnabled || stripeMode !== "test")) {
+    return sendError(res, 403, "Multi-Company checkout is disabled in this environment.");
+  }
+  const body = await readBody(req);
+  let fresh = readDb();
+  let account = fresh.users.find(item => item.id === user.id);
+  let workspace = account?.workspaceSubscription;
+  const plan = workspaceBilling.planFor(workspace?.planId);
+  if (!plan) return sendError(res, 404, "Multi-Company subscription not found.");
+
+  if (pathname === "/api/billing/stripe-confirm") {
+    if (body?.sessionId !== workspace.checkoutSessionId || !workspace.checkoutSessionId) {
+      return sendError(res, 400, "This checkout does not match your Multi-Company account.");
+    }
+    const session = await retrieveStripeCheckoutSession(body.sessionId, true);
+    fresh = readDb();
+    account = fresh.users.find(item => item.id === user.id);
+    if (!account || !workspaceBilling.verifiedPayment(account, session)) {
+      return sendError(res, 409, "Stripe has not confirmed this Multi-Company payment.");
+    }
+    const until = workspaceBilling.paidThrough(session.subscription);
+    if (until <= Date.now() / 1000) return sendError(res, 409, "Stripe has not activated this subscription.");
+    workspace = account.workspaceSubscription;
+    if (!workspace.subscriptionId) {
+      Object.assign(workspace, { subscriptionId: session.subscription.id, paidThrough: until });
+      account.firstMonthPaid = true;
+      account.updatedAt = new Date().toISOString();
+      auditLog(fresh, req, { company: account, user: account, action: "Multi-Company subscription activated" });
+      writeDb(fresh);
+    }
+    return sendJson(res, 200, { customer: publicUser(account) });
+  }
+
+  if (workspace.subscriptionId) return sendError(res, 409, "This workspace already has a subscription.");
+  if (body?.interval !== "month") return sendError(res, 400, "Multi-Company plans are billed monthly.");
+  if (workspace.checkoutSessionId) {
+    const pending = await retrieveStripeCheckoutSession(workspace.checkoutSessionId);
+    if (pending.status === "open" && pending.url) return sendJson(res, 200, { url: pending.url });
+    if (pending.status === "complete") {
+      return sendJson(res, 200, { url: `${originForRequest(req)}/?stripe=success&session_id=${encodeURIComponent(pending.id)}` });
+    }
+    if (pending.status !== "expired") return sendError(res, 409, "The current checkout is still being verified.");
+    fresh = readDb();
+    account = fresh.users.find(item => item.id === user.id);
+    workspace = account?.workspaceSubscription;
+    if (!workspace || workspace.subscriptionId) return sendError(res, 409, "The subscription changed. Refresh the page.");
+    if (workspace.checkoutSessionId === pending.id) {
+      delete workspace.checkoutSessionId;
+      delete workspace.checkoutAttemptId;
+    } else if (workspace.checkoutSessionId) {
+      return sendError(res, 409, "A new checkout has already started. Try again.");
+    }
+  }
+  if (!workspace.checkoutAttemptId) {
+    workspace.checkoutAttemptId = crypto.randomUUID();
+    writeDb(fresh);
+  }
+  const attempt = workspace.checkoutAttemptId;
+  const origin = originForRequest(req);
+  const checkout = await stripeRequest("/checkout/sessions", {
+    mode: "subscription",
+    success_url: `${origin}/?stripe=success&session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${origin}/?stripe=cancelled`,
+    customer_email: account.email,
+    client_reference_id: account.id,
+    "metadata[workspacePlan]": plan.id,
+    "line_items[0][quantity]": "1",
+    "line_items[0][price_data][currency]": "usd",
+    "line_items[0][price_data][product_data][name]": plan.name,
+    "line_items[0][price_data][recurring][interval]": "month",
+    "line_items[0][price_data][unit_amount]": String(plan.monthlyPrice * 100)
+  }, `workspace-${attempt}`);
+  fresh = readDb();
+  account = fresh.users.find(item => item.id === user.id);
+  workspace = account?.workspaceSubscription;
+  if (!workspace || workspace.checkoutAttemptId !== attempt || workspace.subscriptionId) {
+    return sendError(res, 409, "The subscription changed. Refresh the page.");
+  }
+  if (!checkout.id || !checkout.url) return sendError(res, 502, "Stripe did not return a checkout link.");
+  workspace.checkoutSessionId = checkout.id;
+  writeDb(fresh);
+  return sendJson(res, 200, { url: checkout.url });
+}
+
+async function refreshWorkspace(user) {
+  const id = user.workspaceSubscription?.subscriptionId;
+  if (!id || workspaceBilling.publicWorkspace(user)?.active || !stripeConfigured) return user;
+  try {
+    const url = new URL(`https://api.stripe.com/v1/subscriptions/${encodeURIComponent(id)}`);
+    url.searchParams.append("expand[]", "latest_invoice");
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${stripeSecretKey}` }
+    });
+    if (!response.ok) return user;
+    const subscription = await response.json();
+    if (subscription.latest_invoice?.status !== "paid") return user;
+    const until = workspaceBilling.paidThrough(subscription);
+    const latest = readDb();
+    const updated = latest.users.find(item => item.id === user.id);
+    if (updated?.workspaceSubscription?.subscriptionId !== id || until <= Date.now() / 1000) return user;
+    updated.workspaceSubscription.paidThrough = until;
+    writeDb(latest);
+    return updated;
+  } catch {
+    return user;
+  }
 }
 
 function plaidBaseUrl() {
@@ -3561,7 +3679,7 @@ function releaseEligibleBonuses(db, subscriberFreeMonthsOnly = false) {
 }
 
 function ownerCustomerSummary(user) {
-  const plan = currentPlan(user);
+  const plan = workspaceBilling.publicWorkspace(user)?.plan || currentPlan(user);
   const trial = trialSummary(user);
   const documents = [...(user.documents || []), ...(user.complianceDocuments || [])];
   const scannerErrors = documents.filter((item) => item.extracted?.aiError || item.aiScan?.aiError || /fallback|failed|unavailable|not detected/i.test(`${item.scanStatus || ""} ${item.extracted?.dateDetection || ""}`));
@@ -3766,6 +3884,7 @@ async function handleApi(req, res, pathname) {
     const db = readDb();
     const { token, user, actor } = getCurrentUser(req, db);
     if (!user) return sendError(res, 401, "Sign in to view payroll.");
+    if (workspaceBilling.publicWorkspace(user)) return sendError(res, 403, "Payroll belongs to a carrier account.");
     if (db.sessions[token]?.driverId && (!actor || isDriverActor(actor))) {
       return sendError(res, 403, "This account cannot access employer payroll.");
     }
@@ -3835,6 +3954,7 @@ async function handleApi(req, res, pathname) {
 
   if (req.method === "POST" && pathname === "/api/signup") {
     const body = await readBody(req);
+    const workspacePlan = workspaceBilling.planFor(body.subscriptionTier);
     const email = normalizeEmail(body.email);
     const password = String(body.password || "");
     const businessName = String(body.businessName || "").trim();
@@ -3847,7 +3967,9 @@ async function handleApi(req, res, pathname) {
     const acceptedPolicies = body.acceptedPolicies === true || body.acceptedPolicies === "true" || body.acceptedPolicies === "yes";
     const passwordError = passwordValidationError(password);
     if (!email || passwordError) return sendError(res, 400, passwordError || "Enter a valid email address.");
-    if (!businessName || !dotNumber || !companyPhone || !companyAddress) return sendError(res, 400, "Enter the company name, DOT number, phone, and address.");
+    if (!businessName || (!workspacePlan && !dotNumber) || !companyPhone || !companyAddress) {
+      return sendError(res, 400, workspacePlan ? "Enter the company name, phone, and address." : "Enter the company name, DOT number, phone, and address.");
+    }
     if (!adminName) return sendError(res, 400, "Enter the first administrator name.");
     if (selectedRole === "driver" || adminRole === "driver" || !["owner", "admin"].includes(adminRole)) {
       return sendError(res, 400, "Drivers must be invited from an existing company account and cannot create the first administrator account.");
@@ -3855,7 +3977,7 @@ async function handleApi(req, res, pathname) {
     if (!acceptedPolicies) return sendError(res, 400, "Accept the Terms of Service and Privacy Policy to create an account.");
     if (db.users.some((item) => item.email === email)) return sendError(res, 409, "An account already exists for that email.");
 
-    const referrer = findReferrer(db, body.referralCode);
+    const referrer = workspacePlan ? null : findReferrer(db, body.referralCode);
     const createdAt = new Date().toISOString();
     const companyId = crypto.randomUUID();
     const emailVerificationToken = emailVerificationDisabled ? "" : crypto.randomBytes(24).toString("hex");
@@ -3867,7 +3989,7 @@ async function handleApi(req, res, pathname) {
       companyPhone,
       companyAddress,
       adminName,
-      adminRole,
+      adminRole: workspacePlan ? "owner" : adminRole,
       email,
       emailVerified: emailVerificationDisabled,
       emailVerifiedAt: emailVerificationDisabled ? createdAt : "",
@@ -3879,6 +4001,7 @@ async function handleApi(req, res, pathname) {
       role: "admin",
       permissions: normalizePermissions(adminRole),
       subscriptionTier: subscriptionPlans[body.subscriptionTier] ? body.subscriptionTier : "silver",
+      ...(workspacePlan ? { workspaceSubscription: { planId: workspacePlan.id } } : {}),
       trucks: [],
       drivers: [],
       documents: [],
@@ -3886,7 +4009,7 @@ async function handleApi(req, res, pathname) {
       affiliateCode: crypto.randomBytes(5).toString("hex"),
       referredBy: referrer ? String(body.referralCode || "").trim() : "",
       referredByType: referrer?.type || "",
-      firstMonthPaid: betaMode,
+      firstMonthPaid: betaMode && !workspacePlan,
       trialStartedAt: createdAt,
       trialEndsAt: addDaysIso(createdAt, trialDays),
       trialStatus: betaMode ? "Beta Access" : "Trial",
@@ -4419,6 +4542,15 @@ async function handleApi(req, res, pathname) {
   }
 
   if (!user) return sendError(res, 401, "Please sign in first.");
+  if (workspaceBilling.publicWorkspace(user)) {
+    if (req.method === "POST" && ["/api/billing/stripe-checkout", "/api/billing/stripe-confirm"].includes(pathname)) {
+      if (actor) return sendError(res, 403, "The workspace owner must manage this subscription.");
+      return handleWorkspaceBilling(req, res, pathname, user);
+    }
+    if (!["/api/session", "/api/account", "/api/support/issues", "/api/logout", "/api/logout-all"].includes(pathname)) {
+      return sendError(res, 403, "Sign in to a carrier account to use this feature.");
+    }
+  }
   if (isDriverActor(actor) && !driverCanAccessApi(req, pathname)) {
     return sendError(res, 403, "Drivers can only access their own mobile account records.");
   }
@@ -4436,6 +4568,9 @@ async function handleApi(req, res, pathname) {
   }
 
   if (req.method === "GET" && pathname === "/api/session") {
+    if (workspaceBilling.publicWorkspace(user)) {
+      return sendJson(res, 200, { customer: publicUser(await refreshWorkspace(user)), records: emptyRecords() });
+    }
     if (await rescanPendingDocuments(user)) writeDb(db);
     if (isDriverActor(actor)) return sendJson(res, 200, { customer: publicDriverUser(user, actor), records: driverScopedRecords(user, actor) });
     return sendJson(res, 200, { customer: publicUser(user), records: user.records });

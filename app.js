@@ -59,7 +59,6 @@ const state = {
   dashboardRevenueYear: String(new Date().getFullYear()),
   gpsWatchId: null,
   accountMessage: "",
-  selectedWorkspacePlan: "multiCompanyPro",
   pendingMfa: null,
   mfaSetup: null,
   environment: { betaMode: false, label: "" }
@@ -118,7 +117,6 @@ const roleDefaultPermissions = {
   readOnly: ["viewLoads", "viewFinancialInformation", "viewPayroll", "viewDriverQualificationFiles", "exportReports"]
 };
 
-const multiCompanyWorkspaceRoles = ["bookkeeper", "dispatcher", "consultant", "managementTeam"];
 
 const viewPermissionRequirements = {
   affiliate: "exportReports",
@@ -137,17 +135,6 @@ const subscriptionPlans = {
   platinum: { id: "platinum", name: "Growth", minTrucks: 6, maxTrucks: 10, monthlyPrice: 269, annualPrice: 2690 },
   growthPlus: { id: "growthPlus", name: "Growth Plus", minTrucks: 11, maxTrucks: 20, monthlyPrice: 289, annualPrice: 2890, priceNote: "$269 + $20 for each truck over 10", annualNote: "Two months free annually" }
 };
-
-const multiCompanyWorkspacePlans = [
-  { id: "multiCompanyStarter", name: "Multi-Company Starter", companies: "Up to 5", price: "$149/month" },
-  { id: "multiCompanyPro", name: "Multi-Company Pro", companies: "Up to 15", price: "$299/month" }
-];
-
-const sampleWorkspaceCompanies = [
-  { name: "Osborne Trucking LLC", dot: "DOT 1234567", plan: "Growth Plus", status: "Authorized", trucks: 12 },
-  { name: "Blue Ridge Freight LLC", dot: "DOT 7654321", plan: "Small Fleet", status: "Authorized", trucks: 4 },
-  { name: "Peach State Carriers", dot: "DOT 2468101", plan: "Owner-Operator", status: "Pending owner approval", trucks: 1 }
-];
 
 const authScreen = document.querySelector("#authScreen");
 const appShell = document.querySelector("#appShell");
@@ -243,6 +230,13 @@ function setAuthMode(mode) {
   mfaChallenge.classList.add("hidden");
   state.pendingMfa = null;
   authError.textContent = "";
+  updateSignupPackage();
+}
+
+function updateSignupPackage() {
+  const signup = state.authMode === "signup";
+  const workspace = ["multiCompanyStarter", "multiCompanyPro"].includes(authForm.elements.subscriptionTier.value);
+  document.querySelector("#signupDotNumber").style.display = signup && !workspace ? "grid" : "none";
 }
 
 function showDashboard(account, records) {
@@ -256,7 +250,8 @@ function showDashboard(account, records) {
   appShell.classList.remove("hidden");
   customerName.textContent = account.businessName;
   customerFile.textContent = `${account.businessName} - 2026`;
-  setView("dashboard");
+  document.querySelector("#quickAddBtn")?.classList.toggle("hidden", Boolean(account.workspaceSubscription));
+  setView(account.workspaceSubscription?.active ? "multiCompany" : account.workspaceSubscription ? "account" : "dashboard");
   confirmStripeCheckoutFromUrl();
 }
 
@@ -606,10 +601,6 @@ function isAdmin() {
   return hasPermission("manageCompanyUsers");
 }
 
-function canViewMultiCompanyWorkspace() {
-  return isAdmin() || multiCompanyWorkspaceRoles.includes(state.customer?.role);
-}
-
 function customerPermissions() {
   if (Array.isArray(state.customer?.permissions)) return state.customer.permissions;
   return state.customer?.role === "admin" ? Object.keys(permissionCatalog) : roleDefaultPermissions[state.customer?.role] || roleDefaultPermissions.driver;
@@ -621,9 +612,17 @@ function hasPermission(permission) {
 }
 
 function visibleNavItems() {
+  const workspace = state.customer?.workspaceSubscription;
+  if (workspace) {
+    const items = [];
+    if (workspace.active) items.push(navItems.find(item => item.id === "multiCompany"));
+    items.push({ ...navItems.find(item => item.id === "account"), label: "Workspace Billing" });
+    items.push(navItems.find(item => item.id === "support"));
+    return items;
+  }
   if (isDriverAccount()) return navItems.filter((item) => ["dashboard", "support"].includes(item.id));
   return navItems.filter((item) => {
-    if (item.id === "multiCompany") return canViewMultiCompanyWorkspace();
+    if (item.id === "multiCompany") return false;
     return hasPermission(viewPermissionRequirements[item.id]) && (!item.adminOnly || isAdmin());
   });
 }
@@ -634,7 +633,7 @@ function renderNav() {
       <span data-icon="${item.icon}"></span>
       ${item.label}
     </button>
-  `).join("") + (hasPermission("processSettlements") && !isDriverAccount() ? `<a class="nav-button" href="/payroll.html">Payroll &amp; Driver Settlements</a>` : "") + `
+  `).join("") + (hasPermission("processSettlements") && !isDriverAccount() && !state.customer?.workspaceSubscription ? `<a class="nav-button" href="/payroll.html">Payroll &amp; Driver Settlements</a>` : "") + `
     <button class="nav-button signoff-button" type="button" data-sign-out>
       <span data-icon="log-out"></span>
       Sign Out
@@ -650,8 +649,7 @@ function setMobileNavOpen(isOpen) {
 
 function setView(view) {
   const availableItems = visibleNavItems();
-  const nextView = availableItems.some((item) => item.id === view) ? view : "dashboard";
-  if (((view === "account" && !isAdmin()) || (view === "multiCompany" && !canViewMultiCompanyWorkspace())) || !availableItems.some((item) => item.id === view)) return setView("dashboard");
+  const nextView = availableItems.some(item => item.id === view) ? view : availableItems[0].id;
   state.view = nextView;
   const meta = availableItems.find((item) => item.id === nextView) || availableItems[0];
   sectionTitle.textContent = meta.label;
@@ -1653,80 +1651,38 @@ function renderAffiliate() {
 }
 
 function renderMultiCompanyWorkspace() {
+  const workspace = state.customer.workspaceSubscription;
+  if (!workspace?.active) return setView("account");
   content.innerHTML = `
     <div class="metric-grid">
-      ${metric("Workspace model", "Management layer", "Each carrier keeps its own subscription", "users")}
-      ${metric("Approval required", "Owner authorized", "No company can be added without approval", "shield")}
-      ${metric("Company switching", "One login", "Toggle between approved subscriber accounts", "share")}
-      ${metric("Access control", "Suspends automatically", "Inactive company subscriptions pause workspace access", "credit-card")}
+      ${metric("Workspace plan", workspace.plan.name, "Subscription active", "users")}
+      ${metric("Company limit", workspace.plan.companyLimit, "Companies per workspace", "credit-card")}
     </div>
     <section class="panel">
-      <div class="panel-header">
-        <h2>RUNVARA Multi-Company Workspace</h2>
-        <span class="muted">For accountants, dispatchers, consultants, and management teams</span>
-      </div>
+      <div class="panel-header"><h2>Multi-Company Dashboard</h2></div>
       <div class="panel-body">
-        <p class="muted">Manage all of your RUNVARA client accounts from one secure dashboard. Each trucking company maintains its own RUNVARA subscription, data, users, truck limits, billing, and reports.</p>
-        <p class="muted">Accountants, dispatchers, consultants, and management teams can see this workspace option after they gain authorized account access. They can only link a company after the owner approves it.</p>
-        <div class="package-grid">
-          ${multiCompanyWorkspacePlans.map((plan) => `
-            <button class="package-option ${state.selectedWorkspacePlan === plan.id ? "active" : ""}" type="button" data-workspace-plan="${plan.id}">
-              <strong>${plan.name}</strong>
-              <span>${plan.companies} linked companies</span>
-              <em>${plan.price}</em>
-            </button>
-          `).join("")}
-        </div>
+        <p>Each carrier keeps its own RUNVARA account and subscription.</p>
+        <button class="primary-button" type="button" data-view="support">Get help linking a company</button>
       </div>
-    </section>
-    <div class="dashboard-grid">
-      <section class="panel">
-        <div class="panel-header"><h2>Add Authorized Company</h2><span class="muted">Requires owner approval</span></div>
-        <div class="panel-body">
-          <form class="inline-form">
-            <input type="text" placeholder="Business name" aria-label="Business name" />
-            <input type="text" placeholder="DOT number" aria-label="DOT number" />
-            <input type="email" placeholder="Owner email" aria-label="Owner email" />
-            <button class="primary-button" type="button">Request Access</button>
-          </form>
-          <div class="insight-list">
-            <article class="insight-item"><strong>1. Carrier subscribes first</strong><span>The trucking company keeps its own active RUNVARA plan.</span></article>
-            <article class="insight-item"><strong>2. Owner authorizes access</strong><span>The owner invites or approves the professional workspace user.</span></article>
-            <article class="insight-item"><strong>3. Workspace links account</strong><span>The professional can switch into that company after approval.</span></article>
-          </div>
-        </div>
-      </section>
-      <section class="panel">
-        <div class="panel-header"><h2>Linked Companies</h2><span class="muted">Example workspace toggle</span></div>
-        <div class="panel-body">
-          <div class="list account-list">
-            ${sampleWorkspaceCompanies.map((company, index) => `
-              <article class="list-item">
-                <div>
-                  <strong>${company.name}</strong>
-                  <span>${company.dot} · ${company.plan} · ${company.trucks} truck${company.trucks === 1 ? "" : "s"}</span>
-                </div>
-                <div class="table-actions">
-                  <span class="status ${company.status === "Authorized" ? "Paid" : "Pending"}">${company.status}</span>
-                  <button class="chip-button" type="button" ${company.status !== "Authorized" ? "disabled" : ""}>${index === 0 ? "Current" : "Switch"}</button>
-                </div>
-              </article>
-            `).join("")}
-          </div>
-        </div>
-      </section>
-    </div>
+    </section>`;
+}
+
+function renderWorkspaceBilling(workspace) {
+  const customer = state.customer;
+  const enabled = String(customer.integrations?.stripe || "").startsWith("Connected") &&
+    customer.paymentPolicy?.checkoutEnabled !== false && !workspace.hasSubscription;
+  const status = workspace.active ? "Active" : workspace.hasSubscription ? "Awaiting subscription renewal" : "Awaiting payment";
+  content.innerHTML = `
     <section class="panel">
-      <div class="panel-header"><h2>Data Separation Rules</h2><span class="muted">Workspace access is not shared billing</span></div>
+      <div class="panel-header"><h2>Multi-Company subscription</h2><span>${status}</span></div>
       <div class="panel-body">
-        <div class="package-grid">
-          <article class="package-option active"><strong>Carrier billing</strong><span>Separate subscription</span><em>Each company pays for its own trucks and users</em></article>
-          <article class="package-option active"><strong>Workspace fee</strong><span>Separate management fee</span><em>Professional pays for multi-company convenience</em></article>
-          <article class="package-option active"><strong>Inactive carrier</strong><span>Access suspended</span><em>Workspace cannot view that company until active again</em></article>
-        </div>
+        <p><strong>${workspace.plan.name}</strong> &middot; ${money(workspace.plan.monthlyPrice)}/month &middot; Up to ${workspace.plan.companyLimit} companies</p>
+        ${!workspace.hasSubscription ? `<button class="primary-button" type="button" data-stripe-checkout="month" ${enabled ? "" : "disabled"}>Continue to checkout</button>` : ""}
+        ${!enabled && !workspace.hasSubscription ? "<p>Checkout is currently unavailable.</p>" : ""}
+        <p id="workspace-billing-message" class="form-message" role="status"></p>
       </div>
-    </section>
-  `;
+    </section>`;
+  document.querySelector("#workspace-billing-message").textContent = state.accountMessage || "";
 }
 
 function renderAccount() {
@@ -1762,24 +1718,6 @@ function renderAccount() {
           `).join("")}
         </div>
         ${state.accountMessage ? `<p class="form-message">${state.accountMessage}</p>` : ""}
-      </div>
-    </section>
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Multi-Company Workspace Plans</h2>
-        <span class="muted">Add-on for managing multiple active RUNVARA subscribers</span>
-      </div>
-      <div class="panel-body">
-        <p class="muted">Each trucking company keeps its own RUNVARA subscription. These workspace plans are an additional management layer for accountants, dispatchers, consultants, and management teams.</p>
-        <div class="package-grid">
-          ${multiCompanyWorkspacePlans.map((workspacePlan) => `
-            <button class="package-option ${state.selectedWorkspacePlan === workspacePlan.id ? "active" : ""}" type="button" data-workspace-plan="${workspacePlan.id}">
-              <strong>${workspacePlan.name}</strong>
-              <span>${workspacePlan.companies} linked subscriber companies</span>
-              <em>${workspacePlan.price}</em>
-            </button>
-          `).join("")}
-        </div>
       </div>
     </section>
     <section class="panel">
@@ -1878,6 +1816,7 @@ function renderAccount() {
 
 function renderPaymentAccount() {
   const customer = state.customer;
+  if (customer.workspaceSubscription) return renderWorkspaceBilling(customer.workspaceSubscription);
   const plan = customer.subscription || subscriptionPlans[customer.subscriptionTier] || subscriptionPlans.silver;
   const payment = customer.paymentInfo || {};
   const trial = customer.trial;
@@ -2437,7 +2376,7 @@ async function confirmStripeCheckoutFromUrl() {
     state.customer = payload.customer;
     state.accountMessage = "Stripe payment connected. Subscription is active.";
     history.replaceState({}, "", location.pathname);
-    setView("account");
+    setView(payload.customer.workspaceSubscription?.active ? "multiCompany" : "account");
   } catch (error) {
     state.accountMessage = error.message;
     history.replaceState({}, "", location.pathname);
@@ -2597,14 +2536,6 @@ function updateInvitePermissionEditor(select) {
   const editor = form?.querySelector("#permissionEditor");
   if (!form || !editor) return;
   editor.outerHTML = renderPermissionEditor(select.value);
-}
-
-function selectWorkspacePlan(planId) {
-  const plan = multiCompanyWorkspacePlans.find((item) => item.id === planId);
-  if (!plan) return;
-  state.selectedWorkspacePlan = plan.id;
-  state.accountMessage = `${plan.name} selected. Owner authorization is still required before linking any company.`;
-  renderContent();
 }
 
 async function removeTruck(id) {
@@ -3006,7 +2937,6 @@ document.addEventListener("click", (event) => {
   const deleteButton = event.target.closest("[data-delete]");
   const authModeButton = event.target.closest("[data-auth-mode]");
   const planButton = event.target.closest("[data-plan]");
-  const workspacePlanButton = event.target.closest("[data-workspace-plan]");
   const deleteTruckButton = event.target.closest("[data-delete-truck]");
   const deleteDriverButton = event.target.closest("[data-delete-driver]");
   const resendDriverButton = event.target.closest("[data-resend-driver]");
@@ -3041,7 +2971,6 @@ document.addEventListener("click", (event) => {
   if (saveExpenseAmountButton) saveExpenseAmount(saveExpenseAmountButton.closest("[data-expense-amount-form]"));
   if (authModeButton) setAuthMode(authModeButton.dataset.authMode);
   if (planButton) updatePlan(planButton.dataset.plan);
-  if (workspacePlanButton) selectWorkspacePlan(workspacePlanButton.dataset.workspacePlan);
   if (deleteTruckButton) removeTruck(deleteTruckButton.dataset.deleteTruck);
   if (deleteDriverButton) removeDriver(deleteDriverButton.dataset.deleteDriver);
   if (resendDriverButton) resendDriverInvite(resendDriverButton.dataset.resendDriver);
@@ -3260,6 +3189,7 @@ authForm.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (event.target === authForm.elements.subscriptionTier) updateSignupPackage();
   if (event.target.matches("[data-permission-role]")) updateInvitePermissionEditor(event.target);
 });
 
