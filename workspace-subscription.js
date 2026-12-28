@@ -2,6 +2,8 @@ const packages = Object.freeze({
   multiCompanyStarter: { id: "multiCompanyStarter", name: "Multi-Company Starter", companyLimit: 5, monthlyPrice: 149 },
   multiCompanyPro: { id: "multiCompanyPro", name: "Multi-Company Pro", companyLimit: 15, monthlyPrice: 299 }
 });
+const previewEmail = process.env.RUNVARA_WORKSPACE_PREVIEW_EMAIL?.trim().toLowerCase();
+const previewExpiresAt = Date.parse(process.env.RUNVARA_WORKSPACE_PREVIEW_UNTIL || "");
 
 function planFor(id) {
   return typeof id === "string" && Object.hasOwn(packages, id) ? packages[id] : null;
@@ -11,8 +13,11 @@ function publicWorkspace(user) {
   const stored = user.workspaceSubscription;
   const plan = planFor(stored?.planId);
   if (!plan) return null;
-  const active = Boolean(stored.subscriptionId && stored.paidThrough > Date.now() / 1000);
-  return { plan, active, hasSubscription: Boolean(stored.subscriptionId) };
+  const now = Date.now();
+  const paid = Boolean(stored.subscriptionId && stored.paidThrough > now / 1000);
+  const previewEndsAt = !paid && previewEmail && user.emailVerified === true &&
+    user.email === previewEmail && previewExpiresAt > now ? new Date(previewExpiresAt).toISOString() : null;
+  return { plan, active: paid || Boolean(previewEndsAt), hasSubscription: Boolean(stored.subscriptionId), previewEndsAt };
 }
 
 function verifiedPayment(user, session) {

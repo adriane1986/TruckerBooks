@@ -1663,7 +1663,7 @@ function renderMultiCompanyWorkspace() {
   if (!workspace?.active) return setView("account");
   content.innerHTML = `
     <div class="metric-grid">
-      ${metric("Workspace plan", workspace.plan.name, "Subscription active", "users")}
+      ${metric("Workspace plan", workspace.plan.name, workspace.previewEndsAt ? "Temporary test access" : "Subscription active", "users")}
       ${metric("Company limit", workspace.plan.companyLimit, "Companies per workspace", "credit-card")}
     </div>
     <section class="panel">
@@ -1826,14 +1826,17 @@ function renderWorkspaceBilling(workspace) {
   const customer = state.customer;
   const enabled = String(customer.integrations?.stripe || "").startsWith("Connected") &&
     customer.paymentPolicy?.checkoutEnabled !== false && !workspace.hasSubscription;
-  const status = workspace.active ? "Active" : workspace.hasSubscription ? "Awaiting subscription renewal" : "Awaiting payment";
+  const status = workspace.previewEndsAt ? "Temporary test access" :
+    workspace.active ? "Active" : workspace.hasSubscription ? "Awaiting subscription renewal" : "Awaiting payment";
   content.innerHTML = `
     <section class="panel">
       <div class="panel-header"><h2>Multi-Company subscription</h2><span>${status}</span></div>
       <div class="panel-body">
         <p><strong>${workspace.plan.name}</strong> &middot; ${money(workspace.plan.monthlyPrice)}/month &middot; Up to ${workspace.plan.companyLimit} companies</p>
+        ${workspace.previewEndsAt ? `<p>Your test access runs through ${formatDate(workspace.previewEndsAt.slice(0, 10))} (UTC).</p>` : ""}
         ${!workspace.hasSubscription ? `<button class="primary-button" type="button" data-stripe-checkout="month" ${enabled ? "" : "disabled"}>Continue to checkout</button>` : ""}
         ${!enabled && !workspace.hasSubscription ? "<p>Checkout is currently unavailable.</p>" : ""}
+        ${!workspace.active ? "<p>Request Access and Approved Companies are available once your workspace is active.</p>" : ""}
         <p id="workspace-billing-message" class="form-message" role="status"></p>
       </div>
     </section>`;

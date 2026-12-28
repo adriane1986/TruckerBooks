@@ -50,7 +50,7 @@ function apply({ db, account, delegated, method, action, id, body, scopeCompanyC
   if (!account) fail(401, "Sign in to manage company access.");
   if (delegated || (account.adminRole || "owner") !== "owner") fail(403, "Company owner access is required.");
   const workspace = workspaceBilling.publicWorkspace(account);
-  if (workspace && !workspace.active) fail(403, "An active Multi-Company subscription is required.");
+  if (workspace && !workspace.active) fail(403, "An active Multi-Company subscription or a test access grant is required.");
   const requests = db.workspaceCompanyAccess || [];
 
   if (action === "requests" && method === "GET" && !id) {
