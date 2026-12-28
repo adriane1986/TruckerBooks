@@ -256,12 +256,13 @@ function showDashboard(account, records) {
 }
 
 async function restoreSession() {
+  let payload;
   try {
-    const payload = await api("/api/session");
-    showDashboard(payload.customer, payload.records);
+    payload = await api("/api/session");
   } catch {
-    setAuthMode("signin");
+    return;
   }
+  showDashboard(payload.customer, payload.records);
 }
 
 async function signOut() {
@@ -3139,7 +3140,7 @@ document.addEventListener("click", (event) => {
   if (shortcut) setView(shortcut.dataset.viewShortcut);
   if (deleteButton) deleteEntry(deleteButton.dataset.delete);
   if (saveExpenseAmountButton) saveExpenseAmount(saveExpenseAmountButton.closest("[data-expense-amount-form]"));
-  if (authModeButton) setAuthMode(authModeButton.dataset.authMode);
+  if (authModeButton && !authSubmit.disabled) setAuthMode(authModeButton.dataset.authMode);
   if (planButton) updatePlan(planButton.dataset.plan);
   if (deleteTruckButton) removeTruck(deleteTruckButton.dataset.deleteTruck);
   if (deleteDriverButton) removeDriver(deleteDriverButton.dataset.deleteDriver);
@@ -3349,9 +3350,13 @@ authForm.addEventListener("submit", (event) => {
       authForm.reset();
       if (state.authMode === "signup") {
         setAuthMode("signin");
-        authError.textContent = payload.verifyUrl
-          ? `Account created. Verify the administrator email before signing in: ${payload.verifyUrl}`
-          : "Account created. Verify the administrator email before signing in.";
+        authError.textContent = payload.message;
+        if (payload.verifyUrl) {
+          const link = document.createElement("a");
+          link.href = payload.verifyUrl;
+          link.textContent = "Verify administrator email";
+          authError.append(" ", link);
+        }
         return;
       }
       showDashboard(payload.customer, payload.records);
@@ -3369,6 +3374,7 @@ document.addEventListener("change", (event) => {
 });
 
 renderIcons();
+setAuthMode("signin");
 loadEnvironment();
 restoreSession();
 
