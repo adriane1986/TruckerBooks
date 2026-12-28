@@ -615,16 +615,23 @@ function visibleNavItems() {
   const workspace = state.customer?.workspaceSubscription;
   if (workspace) {
     const items = [];
-    if (workspace.active) items.push(navItems.find(item => item.id === "multiCompany"));
+    if (workspace.active) {
+      items.push(navItems.find(item => item.id === "multiCompany"));
+      items.push({ id: "workspaceRequests", label: "Request Access", icon: "users", eyebrow: "Request access to a carrier" });
+    }
     items.push({ ...navItems.find(item => item.id === "account"), label: "Workspace Billing" });
     items.push(navItems.find(item => item.id === "support"));
     return items;
   }
   if (isDriverAccount()) return navItems.filter((item) => ["dashboard", "support"].includes(item.id));
-  return navItems.filter((item) => {
+  const items = navItems.filter((item) => {
     if (item.id === "multiCompany") return false;
     return hasPermission(viewPermissionRequirements[item.id]) && (!item.adminOnly || isAdmin());
   });
+  if (workspaceAccessOwner()) {
+    items.push({ id: "carrierAccess", label: "Company Access Requests", icon: "shield", eyebrow: "Review requests and set permissions" });
+  }
+  return items;
 }
 
 function renderNav() {
@@ -1659,12 +1666,159 @@ function renderMultiCompanyWorkspace() {
       ${metric("Company limit", workspace.plan.companyLimit, "Companies per workspace", "credit-card")}
     </div>
     <section class="panel">
-      <div class="panel-header"><h2>Multi-Company Dashboard</h2></div>
+      <div class="panel-header"><h2>Approved companies</h2>
+        <div class="table-actions">
+          <button class="chip-button" type="button" data-workspace-refresh>Refresh</button>
+          <button class="primary-button" type="button" data-view="workspaceRequests">Request Access</button>
+        </div>
+      </div>
+      <div class="panel-body" id="workspace-access-results"></div>
+    </section>
+    <div id="workspace-company-detail"></div>`;
+  renderWorkspaceAccess("multiCompany");
+}
+
+function workspaceAccessOwner() {
+  const customer = state.customer;
+  return customer?.role === "admin" && (customer.adminRole || "owner") === "owner" && !customer.workspaceSubscription;
+}
+
+function renderWorkspaceAccess(view) {
+  const current = state.customer;
+  const results = document.querySelector("#workspace-access-results");
+  if (!results) return;
+  results.textContent = "Loading company access...";
+  api("/api/workspace/requests").then(({ requests, permissions }) => {
+    if (state.customer?.id !== current?.id || state.view !== view || !results.isConnected) return;
+    const approved = requests.filter(row => row.status === "Approved" && row.companyName);
+    if (view === "multiCompany") {
+      results.innerHTML = approved.map(row => `
+        <article class="list-item">
+          <div><strong>${escapeAttribute(row.companyName)}</strong><span>USDOT ${escapeAttribute(row.dot)}</span>
+          <span>${escapeAttribute(workspacePermissionLabels(row, permissions))}</span></div>
+          <button class="chip-button" type="button" data-workspace-company="${escapeAttribute(row.id)}">View company</button>
+        </article>`).join("") || "<p>No approved companies yet.</p>";
+      return;
+    }
+    if (view === "workspaceRequests") {
+      results.innerHTML = requests.slice().reverse().map(row => `
+        <article class="list-item"><div><strong>${escapeAttribute(row.companyName || `USDOT ${row.dot}`)}</strong>
+          <span>${escapeAttribute(row.status)}</span>
+        </div></article>`).join("") || "<p>No access requests yet.</p>";
+      return;
+    }
+    results.innerHTML = requests.slice().reverse().map(row => renderCarrierAccessRequest(row, permissions)).join("") ||
+      "<p>No incoming company access requests.</p>";
+  }).catch(error => {
+    if (results.isConnected) results.textContent = error.message;
+  });
+}
+
+function workspacePermissionLabels(row, catalog) {
+  return catalog.filter(permission => row.permissions.includes(permission.id)).map(permission => permission.label).join(", ");
+}
+
+function renderCarrierAccessRequest(row, permissions) {
+  const pending = row.status === "Pending";
+  const approved = row.status === "Approved";
+  return `
+    <section class="panel">
+      <div class="panel-header"><h3>${escapeAttribute(row.workspaceName)}</h3><span>${escapeAttribute(row.status)}</span></div>
       <div class="panel-body">
-        <p>Each carrier keeps its own RUNVARA account and subscription.</p>
-        <button class="primary-button" type="button" data-view="support">Get help linking a company</button>
+        <p>${escapeAttribute(row.workspaceEmail)}</p>
+        ${pending || approved ? `
+          <form class="billing-form" data-carrier-access="${escapeAttribute(row.id)}">
+            <fieldset><legend>Allow read-only access to</legend>
+              ${permissions.map(permission => `<label class="owner-checkbox">
+                <input type="checkbox" name="permission" value="${escapeAttribute(permission.id)}" ${row.permissions.includes(permission.id) ? "checked" : ""}>
+                ${escapeAttribute(permission.label)}
+              </label>`).join("")}
+            </fieldset>
+            <div class="billing-actions">
+              <button class="primary-button" name="decision" value="${pending ? "approve" : "update"}" type="submit">${pending ? "Approve access" : "Save permissions"}</button>
+              <button class="ghost-button" name="decision" value="${pending ? "decline" : "revoke"}" type="submit">${pending ? "Decline" : "Revoke access"}</button>
+            </div>
+            <p role="status" class="form-message"></p>
+          </form>` : ""}
       </div>
     </section>`;
+}
+
+function renderWorkspaceRequestPage() {
+  content.innerHTML = `
+    <section class="panel">
+      <div class="panel-header"><h2>Request company access</h2></div>
+      <div class="panel-body">
+        <form class="billing-form" id="workspaceAccessForm">
+          <label>USDOT number<input name="dot" inputmode="numeric" maxlength="20" required></label>
+          <label>Carrier owner email<input name="email" type="email" maxlength="254" required></label>
+          <button class="primary-button" type="submit">Send access request</button>
+          <p role="status" class="form-message"></p>
+        </form>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-header"><h2>Your requests</h2><button class="chip-button" type="button" data-workspace-refresh>Refresh</button></div>
+      <div class="panel-body" id="workspace-access-results"></div>
+    </section>`;
+  renderWorkspaceAccess("workspaceRequests");
+}
+
+function renderCarrierAccessPage() {
+  content.innerHTML = `
+    <section class="panel">
+      <div class="panel-header"><h2>Company access requests</h2><button class="chip-button" type="button" data-workspace-refresh>Refresh</button></div>
+      <div class="panel-body" id="workspace-access-results"></div>
+    </section>`;
+  renderWorkspaceAccess("carrierAccess");
+}
+
+async function submitWorkspaceAccess(event) {
+  const form = event.target;
+  const status = form.querySelector('[role="status"]');
+  const submitter = event.submitter;
+  const fields = new FormData(form);
+  const ownerDecision = form.dataset.carrierAccess;
+  const decision = submitter?.value || "";
+  if (ownerDecision && !decision) return;
+  const buttons = form.querySelectorAll("button[type=submit]");
+  buttons.forEach(button => { button.disabled = true; });
+  if (status) status.textContent = "Saving...";
+  try {
+    const url = ownerDecision ? `/api/workspace/requests/${encodeURIComponent(ownerDecision)}` : "/api/workspace/requests";
+    const body = ownerDecision ? { decision, permissions: fields.getAll("permission") } : { dot: fields.get("dot"), email: fields.get("email") };
+    const result = await api(url, { method: ownerDecision ? "PATCH" : "POST", body: JSON.stringify(body) });
+    if (!form.isConnected) return;
+    if (!ownerDecision) form.reset();
+    if (status) status.textContent = result.status === "Pending" ? "Request sent to the carrier's RUNVARA dashboard." : `Access status: ${result.status}.`;
+    renderWorkspaceAccess(state.view);
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+
+async function openWorkspaceCompany(id) {
+  const target = document.querySelector("#workspace-company-detail");
+  if (!target) return;
+  target.dataset.request = id;
+  target.textContent = "Loading approved company records...";
+  const stillOpen = () => target.isConnected && target.dataset.request === id;
+  try {
+    const { company, records } = await api(`/api/workspace/companies/${encodeURIComponent(id)}`);
+    if (!stillOpen()) return;
+    target.innerHTML = `
+      <section class="panel"><header class="panel-header"><h2>${escapeAttribute(company.companyName)}</h2><span>Read-only access</span></header>
+      <div class="panel-body">${records.map(section => `
+        <h3>${escapeAttribute(section.label)}</h3>
+        ${section.rows.length ? `<table class="data-table"><thead><tr>${section.fields.map(field => `<th scope="col">${escapeAttribute(field)}</th>`).join("")}</tr></thead>
+          <tbody>${section.rows.map(row => `<tr>${section.fields.map(field => `<td>${escapeAttribute(field === "amount" && row[field] !== "" ? money(Number(row[field])) : row[field])}</td>`).join("")}</tr>`).join("")}</tbody></table>` :
+          "<p>No records available in this section.</p>"}
+      `).join("")}</div></section>`;
+  } catch (error) {
+    if (stillOpen()) target.textContent = error.message;
+  }
 }
 
 function renderWorkspaceBilling(workspace) {
@@ -2143,6 +2297,8 @@ function renderContent() {
   if (state.view === "userManagement") renderAccount();
   if (state.view === "account") renderPaymentAccount();
   if (state.view === "multiCompany") renderMultiCompanyWorkspace();
+  if (state.view === "workspaceRequests") renderWorkspaceRequestPage();
+  if (state.view === "carrierAccess") renderCarrierAccessPage();
   if (state.view === "support") renderSupport();
   renderIcons(content);
   refreshClearinghouseRenewalPreviews();
@@ -2932,6 +3088,20 @@ async function stopGpsSharing(updateServer = true) {
 }
 
 document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-workspace-refresh]")) {
+    const detail = document.querySelector("#workspace-company-detail");
+    if (detail) {
+      detail.replaceChildren();
+      delete detail.dataset.request;
+    }
+    renderWorkspaceAccess(state.view);
+    return;
+  }
+  const companyButton = event.target.closest("[data-workspace-company]");
+  if (companyButton) {
+    openWorkspaceCompany(companyButton.dataset.workspaceCompany);
+    return;
+  }
   const navButton = event.target.closest("[data-view]");
   const shortcut = event.target.closest("[data-view-shortcut]");
   const deleteButton = event.target.closest("[data-delete]");
@@ -3017,6 +3187,11 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("submit", (event) => {
+  if (event.target.id === "workspaceAccessForm" || event.target.matches("[data-carrier-access]")) {
+    event.preventDefault();
+    submitWorkspaceAccess(event);
+    return;
+  }
   if (event.target.id === "entryForm") {
     addEntry(event);
   }

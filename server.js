@@ -3,6 +3,7 @@ const fs = require("fs");
 const http = require("http");
 const payrollModule = require("./payroll");
 const workspaceBilling = require("./workspace-subscription");
+const workspaceAccess = require("./workspace-company-access");
 const ownerPortfolioBridge = require("./owner-portfolio-bridge");
 const path = require("path");
 const { pathToFileURL } = require("url");
@@ -3875,6 +3876,32 @@ async function handleApi(req, res, pathname) {
   }
   if (pathname === "/api/owner/portfolio" || pathname.startsWith("/api/owner/customer-queue")) {
     return sendError(res, 401, "Owner connection required.");
+  }
+  const workspaceRoute = /^\/api\/workspace\/(requests|companies)(?:\/([\w-]+))?$/.exec(pathname);
+  if (workspaceRoute) {
+    const write = ["POST", "PATCH"].includes(req.method);
+    if (write && req.headers.origin !== originForRequest(req)) {
+      return sendError(res, 403, "Open RUNVARA to change company access.");
+    }
+    const body = write ? await readBody(req) : null;
+    const db = readDb();
+    const { token, user } = getCurrentUser(req, db);
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const result = workspaceAccess.apply({
+        db, account: user, delegated: Boolean(db.sessions[token]?.driverId),
+        method: req.method, action: workspaceRoute[1], id: workspaceRoute[2], body, scopeCompanyCollection
+      });
+      if (result.changed) {
+        auditLog(db, req, { company: result.company, user, action: result.audit,
+          affectedRecord: auditRecord("multi_company_access", result.payload) });
+        writeDb(db);
+      }
+      return sendJson(res, 200, result.payload);
+    } catch (error) {
+      if (!error.status) throw error;
+      return sendError(res, error.status, error.message);
+    }
   }
   if (["/api/payroll", "/api/payroll/export"].includes(pathname)) {
     if (req.method === "POST" && req.headers.origin !== originForRequest(req)) {
